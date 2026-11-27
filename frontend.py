@@ -237,6 +237,8 @@ occupancy_chart = px.density_heatmap(
     template="plotly_white",
 )
 occupancy_chart.update_traces(
+    autobinx=False,
+    xbins=dict(size=3),
     xgap=2,
     ygap=2,
     hovertemplate="<b>Den:</b> %{y}<br><b>Hodina:</b> %{x}:00<br><b>Návštěvy:</b> %{z:,}<extra></extra>",
@@ -250,6 +252,7 @@ occupancy_chart.update_layout(
     xaxis=dict(
         title=dict(text="Hodina", font=dict(color="#12323A", size=13)),
         tickfont=dict(color="#234C56", size=12),
+        dtick=3,
     ),
     yaxis=dict(
         title=dict(text="Den v týdnu", font=dict(color="#12323A", size=13)),
