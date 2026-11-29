@@ -1,5 +1,6 @@
 # IMPORT LIBRARIES
 # TEST EXPERIMENTAL BRANCH
+import html
 import os
 import streamlit as st
 import pandas as pd
@@ -118,11 +119,80 @@ def load_dashboard_data():
             inplace=True,
         )
 
-    return df_kpis, df_trend, df_wdays, df_activities, df_tariffs, df_churn
+        # 7. Activity cards: 6-month weekly sparkline trend & target age range per activity
+        activity_sparklines_query = """
+        WITH bounds AS (
+            SELECT MAX(date_only::date) AS max_date
+            FROM public.fct_fieldgym_data
+        )
+        SELECT
+            f.activity_type,
+            25 - FLOOR((b.max_date - f.date_only::date) / 7.0)::int AS week_idx,
+            COUNT(*) AS visits
+        FROM public.fct_fieldgym_data f
+        CROSS JOIN bounds b
+        WHERE f.activity_type IS NOT NULL
+          AND f.date_only::date > (b.max_date - 182)
+          AND f.date_only::date <= b.max_date
+        GROUP BY f.activity_type, 25 - FLOOR((b.max_date - f.date_only::date) / 7.0)::int
+        ORDER BY f.activity_type, week_idx
+        """
+        df_activity_sparklines = pd.read_sql(activity_sparklines_query, con=conn)
+
+        activity_stats_query = """
+        WITH bounds AS (
+            SELECT MAX(date_only::date) AS max_date
+            FROM public.fct_fieldgym_data
+        ),
+        recent AS (
+            SELECT
+                f.activity_type,
+                f.date_only::date AS d,
+                f.age,
+                b.max_date
+            FROM public.fct_fieldgym_data f
+            CROSS JOIN bounds b
+            WHERE f.activity_type IS NOT NULL
+              AND f.date_only::date > (b.max_date - 182)
+              AND f.date_only::date <= b.max_date
+        )
+        SELECT
+            activity_type,
+            COUNT(*) AS visits_6m,
+            COUNT(*) FILTER (WHERE d <= max_date - 91) AS visits_prev_3m,
+            COUNT(*) FILTER (WHERE d > max_date - 91) AS visits_last_3m,
+            ROUND(PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY age))::int AS age_p25,
+            ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY age))::int AS age_median,
+            ROUND(PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY age))::int AS age_p75
+        FROM recent
+        GROUP BY activity_type
+        ORDER BY visits_6m DESC
+        """
+        df_activity_stats = pd.read_sql(activity_stats_query, con=conn)
+
+    return (
+        df_kpis,
+        df_trend,
+        df_wdays,
+        df_activities,
+        df_tariffs,
+        df_churn,
+        df_activity_sparklines,
+        df_activity_stats,
+    )
 
 
 try:
-    df_kpis, df_trend, df_wdays, df_activities, df_tariffs, df_churn = load_dashboard_data()
+    (
+        df_kpis,
+        df_trend,
+        df_wdays,
+        df_activities,
+        df_tariffs,
+        df_churn,
+        df_activity_sparklines,
+        df_activity_stats,
+    ) = load_dashboard_data()
 except Exception as e:
     st.error(f"❌ Chyba při načítání dat z databáze: {e}")
     st.stop()
@@ -674,6 +744,170 @@ st.markdown(
         color: #12323A;
         border: 1px solid #27A6B0;
     }
+
+    /* Activity Performance Cards */
+    .activity-cards-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.15rem;
+        margin-top: 0.25rem;
+    }
+    @media (max-width: 820px) {
+        .activity-cards-grid {
+            grid-template-columns: 1fr;
+        }
+    }
+    .activity-card {
+        background-color: #FFFFFF;
+        border: 1px solid #B3ECEE;
+        border-top: 4px solid #27A6B0;
+        border-radius: 14px;
+        box-shadow: 0 2px 8px rgba(18, 50, 58, 0.06);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        overflow: hidden;
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .activity-card:hover {
+        transform: translateY(-2px);
+        box-shadow: 0 6px 16px rgba(39, 166, 176, 0.14);
+    }
+    .activity-card-main {
+        padding: 1.1rem 1.35rem 1rem 1.35rem;
+    }
+    .activity-card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        margin-bottom: 0.85rem;
+    }
+    .activity-card-title {
+        font-family: 'Oswald', sans-serif;
+        font-size: 1.35rem;
+        font-weight: 700;
+        color: #12323A;
+        letter-spacing: 0.01em;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.45rem;
+    }
+    .activity-card-visits {
+        font-size: 0.78rem;
+        font-weight: 600;
+        color: #234C56;
+        background-color: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 999px;
+        padding: 0.2rem 0.65rem;
+        white-space: nowrap;
+    }
+    .activity-card-body {
+        display: grid;
+        grid-template-columns: 1.35fr 1fr;
+        gap: 1.15rem;
+        align-items: stretch;
+    }
+    @media (max-width: 520px) {
+        .activity-card-body {
+            grid-template-columns: 1fr;
+        }
+    }
+    .activity-col-label {
+        font-size: 0.84rem;
+        font-weight: 600;
+        color: #234C56;
+        margin-bottom: 0.45rem;
+    }
+    .activity-sparkline-wrap {
+        width: 100%;
+        margin-bottom: 0.55rem;
+    }
+    .activity-sparkline-wrap svg {
+        width: 100%;
+        height: auto;
+        max-height: 68px;
+        display: block;
+        overflow: visible;
+    }
+    .activity-trend-row {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.25rem;
+    }
+    .activity-delta-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.3rem;
+        padding: 0.22rem 0.7rem;
+        border-radius: 999px;
+        font-family: 'Oswald', sans-serif;
+        font-size: 1.15rem;
+        font-weight: 700;
+        line-height: 1.25;
+        letter-spacing: 0.01em;
+    }
+    .activity-delta-pos {
+        background-color: #D1FAE5;
+        color: #065F46;
+        border: 1px solid #6EE7B7;
+    }
+    .activity-delta-neg {
+        background-color: #FEE2E2;
+        color: #991B1B;
+        border: 1px solid #FCA5A5;
+    }
+    .activity-gym-avg {
+        font-size: 0.8rem;
+        color: #475569;
+    }
+    .activity-target-col {
+        border-left: 1px solid #E2E8F0;
+        padding-left: 1.15rem;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+    }
+    @media (max-width: 520px) {
+        .activity-target-col {
+            border-left: none;
+            border-top: 1px solid #E2E8F0;
+            padding-left: 0;
+            padding-top: 0.85rem;
+        }
+    }
+    .activity-age-box {
+        display: flex;
+        flex-direction: column;
+        justify-content: center;
+        flex: 1;
+        padding: 0.35rem 0;
+    }
+    .activity-age-value {
+        font-family: 'Oswald', sans-serif;
+        font-size: 1.9rem;
+        font-weight: 700;
+        color: #12323A;
+        line-height: 1.15;
+    }
+    .activity-age-sub {
+        font-size: 0.78rem;
+        color: #475569;
+        margin-top: 0.3rem;
+    }
+    .activity-card-footer {
+        background-color: #EFFCFC;
+        border-top: 1px solid #B3ECEE;
+        padding: 0.68rem 1.35rem;
+        font-size: 0.86rem;
+        line-height: 1.45;
+        color: #12323A;
+    }
+    .activity-card-footer b {
+        color: #27A6B0;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -691,6 +925,7 @@ with st.sidebar:
             <a href="#aktualni-trend">📈 Aktuální trend</a>
             <a href="#vytizenost-v-case">🕒 Vytíženost v čase</a>
             <a href="#podil-tarifu-a-aktivit">🎯 Tarify a aktivity</a>
+            <a href="#vykonnost-aktivit">🏋️ Výkonnost aktivit</a>
             <a href="#tabulka-churnu">⚠️ Riziko odchodu (Churn)</a>
         </div>
         """,
@@ -804,6 +1039,168 @@ with col2:
             '<div class="chart-caption">💡 <b>Podíl tarifů:</b> Ukazuje zastoupení jednotlivých typů členství a permanentek mezi návštěvníky fitka.</div>',
             unsafe_allow_html=True,
         )
+
+st.write("")
+
+# SECTION: ACTIVITY PERFORMANCE CARDS
+st.markdown('<div id="vykonnost-aktivit"></div>', unsafe_allow_html=True)
+st.subheader('🏋️ Výkonnost aktivit (posledních 6 měsíců)', divider='gray')
+st.markdown(
+    '<p class="section-desc"><b>Co karty ukazují:</b> Přehled každé z pěti hlavních aktivit fitka za posledních 6 měsíců. Vlevo vidíte týdenní trend popularity a procentuální růst či pokles (poslední 3 měsíce oproti předchozím 3 měsícům) ve srovnání s průměrem fitka, vpravo hlavní cílovou věkovou skupinu (jádro 50 % návštěvníků) a dole konkrétní marketingové doporučení.</p>',
+    unsafe_allow_html=True,
+)
+
+ACTIVITY_ICONS = {
+    "Box": "🥊",
+    "CrossFit": "🏋️",
+    "Open Gym": "💪",
+    "Kalistenika": "🤸",
+    "MMA": "🥋",
+}
+
+
+def format_cz_pct(value: float) -> str:
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:.1f} %".replace(".", ",")
+
+
+def build_sparkline_svg(values: list[int], is_positive: bool, grad_id: str) -> str:
+    width, height = 280.0, 64.0
+    pad_x, pad_top, pad_bottom = 6.0, 7.0, 7.0
+    stroke_color = "#059669" if is_positive else "#DC2626"
+
+    if not values:
+        return f'<svg viewBox="0 0 {width:.0f} {height:.0f}" xmlns="http://www.w3.org/2000/svg"></svg>'
+
+    if len(values) == 1:
+        values = [values[0], values[0]]
+
+    min_v = min(values)
+    max_v = max(values)
+    span = max(max_v - min_v, 1)
+    plot_w = width - 2 * pad_x
+    plot_h = height - pad_top - pad_bottom
+    step_x = plot_w / (len(values) - 1)
+
+    pts = []
+    for i, v in enumerate(values):
+        x = pad_x + i * step_x
+        y = pad_top + plot_h * (1.0 - (v - min_v) / span)
+        pts.append((x, y))
+
+    line_points = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
+    baseline_y = height - pad_bottom
+    area_points = f"{pts[0][0]:.1f},{baseline_y:.1f} {line_points} {pts[-1][0]:.1f},{baseline_y:.1f}"
+    avg_val = sum(values) / len(values)
+    avg_y = pad_top + plot_h * (1.0 - (avg_val - min_v) / span)
+    last_x, last_y = pts[-1]
+
+    return (
+        f'<svg viewBox="0 0 {width:.0f} {height:.0f}" xmlns="http://www.w3.org/2000/svg">'
+        f'<defs>'
+        f'<linearGradient id="{grad_id}" x1="0" y1="0" x2="0" y2="1">'
+        f'<stop offset="0%" stop-color="{stroke_color}" stop-opacity="0.22"/>'
+        f'<stop offset="100%" stop-color="{stroke_color}" stop-opacity="0.01"/>'
+        f'</linearGradient>'
+        f'</defs>'
+        f'<line x1="{pad_x:.1f}" y1="{avg_y:.1f}" x2="{width - pad_x:.1f}" y2="{avg_y:.1f}" '
+        f'stroke="#CBD5E1" stroke-width="1" stroke-dasharray="3 3"/>'
+        f'<polygon points="{area_points}" fill="url(#{grad_id})"/>'
+        f'<polyline points="{line_points}" fill="none" stroke="{stroke_color}" '
+        f'stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        f'<circle cx="{last_x:.1f}" cy="{last_y:.1f}" r="3.8" fill="{stroke_color}" stroke="#FFFFFF" stroke-width="1.6"/>'
+        f'</svg>'
+    )
+
+
+def build_activity_action_comment(growth_pct: float, gym_avg_pct: float, age_range: str) -> str:
+    if growth_pct < 0:
+        return f"pokles zájmu – spustit reaktivační promo pro věk {age_range} a prověřit rozvrh lekcí."
+    if growth_pct >= gym_avg_pct + 1.5:
+        return f"silný růst nad průměrem – cílit akviziční kampaně na {age_range} a zvážit posílení kapacity."
+    if growth_pct >= gym_avg_pct:
+        return f"stabilní růst – cílit kampaně na {age_range} a podpořit opakované návštěvy."
+    return f"roste pomaleji než průměr fitka – podpořit viditelnost aktivity u skupiny {age_range}."
+
+
+@st.cache_data(show_spinner=False)
+def build_activity_cards_html(df_stats: pd.DataFrame, df_sparklines: pd.DataFrame) -> str:
+    if df_stats.empty:
+        return ""
+
+    stats = df_stats.copy()
+    stats["growth_pct"] = stats.apply(
+        lambda r: ((r["visits_last_3m"] - r["visits_prev_3m"]) / r["visits_prev_3m"] * 100.0)
+        if r["visits_prev_3m"]
+        else 0.0,
+        axis=1,
+    )
+    gym_avg_pct = float(stats["growth_pct"].mean())
+    gym_avg_str = format_cz_pct(gym_avg_pct)
+
+    spark_map: dict[str, list[int]] = {}
+    if not df_sparklines.empty:
+        for act, grp in df_sparklines.groupby("activity_type"):
+            week_counts = dict(zip(grp["week_idx"].astype(int), grp["visits"].astype(int)))
+            spark_map[str(act)] = [week_counts.get(w, 0) for w in range(26)]
+
+    cards_html = []
+    for idx, row in enumerate(stats.itertuples(index=False)):
+        act_name = str(row.activity_type)
+        icon = ACTIVITY_ICONS.get(act_name, "🔥")
+        visits_6m_str = f"{int(row.visits_6m):,}".replace(",", " ")
+        growth_pct = float(row.growth_pct)
+        is_positive = growth_pct >= 0
+        delta_cls = "activity-delta-pos" if is_positive else "activity-delta-neg"
+        arrow = "▲" if is_positive else "▼"
+        delta_str = format_cz_pct(growth_pct)
+
+        if pd.notna(row.age_p25) and pd.notna(row.age_p75):
+            age_range = f"{int(row.age_p25)}–{int(row.age_p75)} let"
+            age_sub = f"jádro 50 % návštěvníků • medián {int(row.age_median)} let"
+        else:
+            age_range = "N/A"
+            age_sub = "věková data nejsou k dispozici"
+
+        spark_svg = build_sparkline_svg(spark_map.get(act_name, []), is_positive, f"fg-spark-{idx}")
+        comment = build_activity_action_comment(growth_pct, gym_avg_pct, age_range)
+
+        cards_html.append(
+            f'<div class="activity-card">'
+            f'<div class="activity-card-main">'
+            f'<div class="activity-card-header">'
+            f'<div class="activity-card-title">{html.escape(act_name)} <span>{icon}</span></div>'
+            f'<div class="activity-card-visits">{visits_6m_str} návštěv / 6 měs.</div>'
+            f'</div>'
+            f'<div class="activity-card-body">'
+            f'<div>'
+            f'<div class="activity-col-label">Popularita (6 měsíců):</div>'
+            f'<div class="activity-sparkline-wrap">{spark_svg}</div>'
+            f'<div class="activity-trend-row">'
+            f'<span class="activity-delta-pill {delta_cls}">{arrow} {delta_str}</span>'
+            f'<span class="activity-gym-avg">(průměr fitka je {gym_avg_str})</span>'
+            f'</div>'
+            f'</div>'
+            f'<div class="activity-target-col">'
+            f'<div class="activity-col-label">Hlavní cílová skupina:</div>'
+            f'<div class="activity-age-box">'
+            f'<div class="activity-age-value">{html.escape(age_range)}</div>'
+            f'<div class="activity-age-sub">{html.escape(age_sub)}</div>'
+            f'</div>'
+            f'</div>'
+            f'</div>'
+            f'</div>'
+            f'<div class="activity-card-footer"><b>Doporučení:</b> {html.escape(comment)}</div>'
+            f'</div>'
+        )
+
+    return f'<div class="activity-cards-grid">{"".join(cards_html)}</div>'
+
+
+st.markdown(
+    build_activity_cards_html(df_activity_stats, df_activity_sparklines),
+    unsafe_allow_html=True,
+)
 
 st.write("")
 
