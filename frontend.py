@@ -1,10 +1,11 @@
 # IMPORT LIBRARIES
 # TEST EXPERIMENTAL BRANCH
+from datetime import date
 import html
 import os
 import streamlit as st
 import pandas as pd
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from dotenv import load_dotenv
 import psycopg2
 import plotly.express as px
@@ -45,10 +46,10 @@ def get_engine():
 
 
 @st.cache_data(ttl=600, show_spinner="Načítání dat z databáze...")
-def load_dashboard_data():
+def load_static_data():
     engine = get_engine()
     with engine.connect() as conn:
-        # 1. KPIs & Date Range aggregated directly in PostgreSQL (returns 1 row instead of whole table)
+        # 1. KPIs & Date Range (unfiltered overall summary + slider bounds from fct_fieldgym_data)
         kpi_query = """
         WITH bounds AS (
             SELECT MIN(date_only::date) AS min_date, MAX(date_only::date) AS max_date
@@ -73,34 +74,17 @@ def load_dashboard_data():
         """
         df_kpis = pd.read_sql(kpi_query, con=conn)
 
-        # 2. Weekly trend data
-        df_trend = pd.read_sql("SELECT * FROM public.fct_weeks", con=conn)
-        df_trend["week_start"] = pd.to_datetime(df_trend["week_start"])
-
-        # 3. Heatmap occupancy data pre-aggregated in SQL (max 168 rows instead of full table)
-        wdays_query = """
-        SELECT
-            hour,
-            TRIM(den_v_tydnu) AS den_v_tydnu,
-            COUNT(member_id) AS visit_count
-        FROM (SELECT DISTINCT * FROM public.fct_wdays_time) t
-        GROUP BY hour, TRIM(den_v_tydnu)
-        """
-        df_wdays = pd.read_sql(wdays_query, con=conn)
-
-        # 4. Favorite activities
-        df_activities = pd.read_sql(
-            "SELECT DISTINCT activity_type, total_visits FROM public.fct_favorite_activity_month",
+        # 2. Filter option lists from dedicated dimension/summary tables
+        df_activity_opts = pd.read_sql(
+            "SELECT DISTINCT activity_type FROM public.fct_favorite_activity_month WHERE activity_type IS NOT NULL ORDER BY activity_type",
+            con=conn,
+        )
+        df_tariff_opts = pd.read_sql(
+            "SELECT DISTINCT tariff_type FROM public.fct_favorite_tariffs WHERE tariff_type IS NOT NULL ORDER BY tariff_type",
             con=conn,
         )
 
-        # 5. Favorite tariffs
-        df_tariffs = pd.read_sql(
-            "SELECT DISTINCT tariff_type, count FROM public.fct_favorite_tariffs",
-            con=conn,
-        )
-
-        # 6. Churn table
+        # 3. Churn table (unfiltered)
         df_churn = pd.read_sql(
             "SELECT member_id, total_visits, first_visit, last_visit, days_since_last_visit FROM public.fct_churn",
             con=conn,
@@ -119,8 +103,118 @@ def load_dashboard_data():
             inplace=True,
         )
 
-        # 7. Activity cards: 6-month weekly sparkline trend & target age range per activity
-        activity_sparklines_query = """
+    list_activities = ["Vše"] + df_activity_opts["activity_type"].dropna().tolist()
+    list_tariffs = ["Vše"] + df_tariff_opts["tariff_type"].dropna().tolist()
+    return df_kpis, list_activities, list_tariffs, df_churn
+
+
+@st.cache_data(ttl=600, show_spinner="Aktualizace grafů podle filtrů...")
+def load_filtered_charts_data(
+    start_date: date,
+    end_date: date,
+    selected_activity: str,
+    selected_tariff: str,
+):
+    engine = get_engine()
+    params: dict[str, object] = {
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+
+    all_clauses = ["date_only::date BETWEEN :start_date AND :end_date"]
+    act_share_clauses = ["date_only::date BETWEEN :start_date AND :end_date", "activity_type IS NOT NULL"]
+    tariff_share_clauses = ["date_only::date BETWEEN :start_date AND :end_date", "tariff_type IS NOT NULL"]
+
+    if selected_activity != "Vše":
+        params["activity"] = selected_activity
+        all_clauses.append("activity_type = :activity")
+        tariff_share_clauses.append("activity_type = :activity")
+
+    if selected_tariff != "Vše":
+        params["tariff"] = selected_tariff
+        all_clauses.append("tariff_type = :tariff")
+        act_share_clauses.append("tariff_type = :tariff")
+
+    where_all = " AND ".join(all_clauses)
+    where_act_share = " AND ".join(act_share_clauses)
+    where_tariff_share = " AND ".join(tariff_share_clauses)
+
+    with engine.connect() as conn:
+        # 1. Weekly unique visitors trend (all filters apply)
+        trend_query = text(f"""
+        SELECT
+            EXTRACT(ISOYEAR FROM date_only::date)::int AS year,
+            EXTRACT(WEEK FROM date_only::date)::int AS week,
+            DATE_TRUNC('week', date_only::timestamp)::date AS week_start,
+            COUNT(DISTINCT member_id) AS number_of_unique_visitors
+        FROM public.fct_fieldgym_data
+        WHERE {where_all}
+        GROUP BY 1, 2, 3
+        ORDER BY week_start
+        """)
+        df_trend = pd.read_sql(trend_query, con=conn, params=params)
+        if not df_trend.empty:
+            df_trend["week_start"] = pd.to_datetime(df_trend["week_start"])
+
+        # 2. Heatmap occupancy (all filters apply)
+        wdays_query = text(f"""
+        SELECT
+            EXTRACT(HOUR FROM date_time)::int AS hour,
+            CASE EXTRACT(ISODOW FROM date_only::date)::int
+                WHEN 1 THEN 'Pondělí'
+                WHEN 2 THEN 'Úterý'
+                WHEN 3 THEN 'Středa'
+                WHEN 4 THEN 'Čtvrtek'
+                WHEN 5 THEN 'Pátek'
+                WHEN 6 THEN 'Sobota'
+                WHEN 7 THEN 'Neděle'
+            END AS den_v_tydnu,
+            COUNT(DISTINCT member_id) AS visit_count
+        FROM public.fct_fieldgym_data
+        WHERE {where_all}
+        GROUP BY 1, 2
+        """)
+        df_wdays = pd.read_sql(wdays_query, con=conn, params=params)
+
+        # 3. Activity share (date + tariff filter apply; activity filter highlights slice instead of collapsing to 100%)
+        activities_query = text(f"""
+        SELECT
+            activity_type,
+            COUNT(*) AS total_visits
+        FROM public.fct_fieldgym_data
+        WHERE {where_act_share}
+        GROUP BY activity_type
+        ORDER BY total_visits DESC
+        """)
+        df_activities = pd.read_sql(activities_query, con=conn, params=params)
+
+        # 4. Tariff share (date + activity filter apply; tariff filter highlights slice instead of collapsing to 100%)
+        tariffs_query = text(f"""
+        SELECT
+            tariff_type,
+            COUNT(*) AS count
+        FROM public.fct_fieldgym_data
+        WHERE {where_tariff_share}
+        GROUP BY tariff_type
+        ORDER BY count DESC
+        """)
+        df_tariffs = pd.read_sql(tariffs_query, con=conn, params=params)
+
+    return df_trend, df_wdays, df_activities, df_tariffs
+
+
+@st.cache_data(ttl=600, show_spinner="Načítání výkonnosti aktivit...")
+def load_activity_cards_data(selected_tariff: str):
+    """Loads 6-month activity performance cards. Only tariff filter applies (date and activity filters do not)."""
+    engine = get_engine()
+    params: dict[str, object] = {}
+    tariff_clause = ""
+    if selected_tariff != "Vše":
+        tariff_clause = " AND f.tariff_type = :tariff"
+        params["tariff"] = selected_tariff
+
+    with engine.connect() as conn:
+        activity_sparklines_query = text(f"""
         WITH bounds AS (
             SELECT MAX(date_only::date) AS max_date
             FROM public.fct_fieldgym_data
@@ -134,12 +228,13 @@ def load_dashboard_data():
         WHERE f.activity_type IS NOT NULL
           AND f.date_only::date > (b.max_date - 182)
           AND f.date_only::date <= b.max_date
+          {tariff_clause}
         GROUP BY f.activity_type, 25 - FLOOR((b.max_date - f.date_only::date) / 7.0)::int
         ORDER BY f.activity_type, week_idx
-        """
-        df_activity_sparklines = pd.read_sql(activity_sparklines_query, con=conn)
+        """)
+        df_activity_sparklines = pd.read_sql(activity_sparklines_query, con=conn, params=params)
 
-        activity_stats_query = """
+        activity_stats_query = text(f"""
         WITH bounds AS (
             SELECT MAX(date_only::date) AS max_date
             FROM public.fct_fieldgym_data
@@ -155,6 +250,7 @@ def load_dashboard_data():
             WHERE f.activity_type IS NOT NULL
               AND f.date_only::date > (b.max_date - 182)
               AND f.date_only::date <= b.max_date
+              {tariff_clause}
         )
         SELECT
             activity_type,
@@ -167,39 +263,17 @@ def load_dashboard_data():
         FROM recent
         GROUP BY activity_type
         ORDER BY visits_6m DESC
-        """
-        df_activity_stats = pd.read_sql(activity_stats_query, con=conn)
+        """)
+        df_activity_stats = pd.read_sql(activity_stats_query, con=conn, params=params)
 
-    return (
-        df_kpis,
-        df_trend,
-        df_wdays,
-        df_activities,
-        df_tariffs,
-        df_churn,
-        df_activity_sparklines,
-        df_activity_stats,
-    )
+    return df_activity_sparklines, df_activity_stats
 
 
 try:
-    (
-        df_kpis,
-        df_trend,
-        df_wdays,
-        df_activities,
-        df_tariffs,
-        df_churn,
-        df_activity_sparklines,
-        df_activity_stats,
-    ) = load_dashboard_data()
+    df_kpis, list_activities, list_tariffs, df_churn = load_static_data()
 except Exception as e:
     st.error(f"❌ Chyba při načítání dat z databáze: {e}")
     st.stop()
-
-# EXTRACT FILTER LISTS & DATES
-list_activities = ["Vše"] + df_activities["activity_type"].dropna().unique().tolist()
-list_tariffs = ["Vše"] + df_tariffs["tariff_type"].dropna().unique().tolist()
 
 kpi_row = df_kpis.iloc[0]
 min_date = pd.to_datetime(kpi_row["min_date"]).date()
@@ -254,155 +328,195 @@ DISTINCT_CHART_PALETTE = [
     "#7FDDE1",  # FieldGym Bright Cyan
 ]
 DAYS_ORDER_TOP_DOWN = ["Pondělí", "Úterý", "Středa", "Čtvrtek", "Pátek", "Sobota", "Neděle"]
+MUTED_SLICE_PALETTE = [
+    "#CBD5E1",
+    "#DCE6EE",
+    "#94A3B8",
+    "#E2E8F0",
+    "#B6C4D1",
+    "#D1DCE5",
+    "#A8B9C8",
+]
 
-## Aktuální trend návštěvnosti - line chart
-current_trend_chart = px.line(
-    df_trend,
-    x='week_start',
-    y='number_of_unique_visitors',
-    custom_data=['week'],
-    labels={'week_start': 'Týden', 'number_of_unique_visitors': 'Počet návštěvníků'},
-    template="plotly_white",
-)
-current_trend_chart.update_traces(
-    line=dict(color="#27A6B0", width=3),
-    mode="lines+markers",
-    marker=dict(size=6, color="#12323A", line=dict(color="#FFFFFF", width=1.5)),
-    fill="tozeroy",
-    fillcolor="rgba(39, 166, 176, 0.12)",
-    hovertemplate="<b>Týden:</b> %{customdata[0]}<br><b>Začátek týdne:</b> %{x|%d.%m.%Y}<br><b>Počet návštěvníků:</b> %{y:,}<extra></extra>",
-)
-current_trend_chart.update_layout(
-    font=CHART_FONT,
-    plot_bgcolor="#FFFFFF",
-    paper_bgcolor="#FFFFFF",
-    margin=dict(l=10, r=10, t=20, b=10),
-    hovermode="x unified",
-    hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
-    xaxis=dict(
-        title=dict(text="Datum", font=dict(color="#12323A", size=13)),
-        tickfont=dict(color="#234C56", size=12),
-        tickformat="%m.%Y",
-        hoverformat="%d.%m.%Y",
-        showgrid=False,
-        linecolor="#B3ECEE",
-    ),
-    yaxis=dict(
-        title=dict(text="Počet návštěv", font=dict(color="#12323A", size=13)),
-        tickfont=dict(color="#234C56", size=12),
-        gridcolor="#EFFCFC",
-        zeroline=False,
-    ),
-)
 
-## Vytíženost v čase - heatmap
-occupancy_chart = px.density_heatmap(
-    df_wdays,
-    x='hour',
-    y='den_v_tydnu',
-    z='visit_count',
-    histfunc='sum',
-    category_orders={'den_v_tydnu': DAYS_ORDER_TOP_DOWN},
-    color_continuous_scale=['#EFFCFC', '#B3ECEE', '#27A6B0', '#234C56', '#12323A'],
-    labels={'hour': 'Hodina', 'den_v_tydnu': 'Den v týdnu', 'visit_count': 'Počet návštěv'},
-    template="plotly_white",
-)
-occupancy_chart.update_traces(
-    autobinx=False,
-    xbins=dict(size=3),
-    xgap=2,
-    ygap=2,
-    hovertemplate="<b>Den:</b> %{y}<br><b>Hodina:</b> %{x}:00<br><b>Návštěvy:</b> %{z:,}<extra></extra>",
-)
-occupancy_chart.update_layout(
-    font=CHART_FONT,
-    plot_bgcolor="#FFFFFF",
-    paper_bgcolor="#FFFFFF",
-    margin=dict(l=10, r=10, t=20, b=10),
-    hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
-    xaxis=dict(
-        title=dict(text="Hodina", font=dict(color="#12323A", size=13)),
-        tickfont=dict(color="#234C56", size=12),
-        dtick=3,
-    ),
-    yaxis=dict(
-        title=dict(text="Den v týdnu", font=dict(color="#12323A", size=13)),
-        tickfont=dict(color="#234C56", size=12),
-        categoryorder="array",
-        categoryarray=list(reversed(DAYS_ORDER_TOP_DOWN)),
-    ),
-    coloraxis_colorbar=dict(
-        title=dict(text="Návštěvy", font=dict(color="#12323A", size=13)),
-        tickfont=dict(color="#234C56", size=12),
-    ),
-)
+def build_filter_bar_html(label: str, pills: list[tuple[str, str]]) -> str:
+    """Render a compact FieldGym filter badge bar. Variant: 'default', 'active', 'highlight', 'muted'."""
+    pills_html = "".join(
+        f'<span class="filter-pill filter-pill-{variant}">{html.escape(text_val)}</span>'
+        for text_val, variant in pills
+    )
+    return (
+        f'<div class="filter-bar">'
+        f'<span class="filter-bar-label">{html.escape(label)}</span>'
+        f'{pills_html}'
+        f'</div>'
+    )
 
-## Podíl tarifů a aktivit - pie charts
-pie_chart_tariffs = px.pie(
-    df_tariffs,
-    names='tariff_type',
-    values='count',
-    title='Podíl tarifů mezi členy',
-    hole=0.45,
-    color_discrete_sequence=DISTINCT_CHART_PALETTE,
-    template="plotly_white",
-)
-pie_chart_tariffs.update_traces(
-    textinfo="percent",
-    textfont=dict(size=13, color="#FFFFFF"),
-    marker=dict(line=dict(color="#FFFFFF", width=2.5)),
-    hovertemplate="<b>%{label}</b><br>Počet: %{value:,} (%{percent})<extra></extra>",
-)
-pie_chart_tariffs.update_layout(
-    font=CHART_FONT,
-    plot_bgcolor="#FFFFFF",
-    paper_bgcolor="#FFFFFF",
-    title=dict(text="Podíl tarifů mezi členy", font=dict(family="Oswald, sans-serif", size=18, color="#12323A")),
-    margin=dict(l=20, r=20, t=55, b=85),
-    hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
-    legend=dict(
-        orientation="h",
-        yanchor="top",
-        y=-0.08,
-        xanchor="center",
-        x=0.5,
-        font=dict(color="#12323A", size=13),
-        bgcolor="rgba(255, 255, 255, 0.95)",
-    ),
-)
 
-pie_chart_activities = px.pie(
-    df_activities,
-    names='activity_type',
-    values='total_visits',
-    title='Podíl aktivit mezi členy',
-    hole=0.45,
-    color_discrete_sequence=DISTINCT_CHART_PALETTE,
-    template="plotly_white",
-)
-pie_chart_activities.update_traces(
-    textinfo="percent",
-    textfont=dict(size=13, color="#FFFFFF"),
-    marker=dict(line=dict(color="#FFFFFF", width=2.5)),
-    hovertemplate="<b>%{label}</b><br>Počet návštěv: %{value:,} (%{percent})<extra></extra>",
-)
-pie_chart_activities.update_layout(
-    font=CHART_FONT,
-    plot_bgcolor="#FFFFFF",
-    paper_bgcolor="#FFFFFF",
-    title=dict(text="Podíl aktivit mezi členy", font=dict(family="Oswald, sans-serif", size=18, color="#12323A")),
-    margin=dict(l=20, r=20, t=55, b=85),
-    hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
-    legend=dict(
-        orientation="h",
-        yanchor="top",
-        y=-0.08,
-        xanchor="center",
-        x=0.5,
-        font=dict(color="#12323A", size=13),
-        bgcolor="rgba(255, 255, 255, 0.95)",
-    ),
-)
+def build_trend_chart(df_trend_data: pd.DataFrame):
+    chart = px.line(
+        df_trend_data,
+        x='week_start',
+        y='number_of_unique_visitors',
+        custom_data=['week'],
+        labels={'week_start': 'Týden', 'number_of_unique_visitors': 'Počet návštěvníků'},
+        template="plotly_white",
+    )
+    chart.update_traces(
+        line=dict(color="#27A6B0", width=3),
+        mode="lines+markers",
+        marker=dict(size=6, color="#12323A", line=dict(color="#FFFFFF", width=1.5)),
+        fill="tozeroy",
+        fillcolor="rgba(39, 166, 176, 0.12)",
+        hovertemplate="<b>Týden:</b> %{customdata[0]}<br><b>Začátek týdne:</b> %{x|%d.%m.%Y}<br><b>Počet návštěvníků:</b> %{y:,}<extra></extra>",
+    )
+    chart.update_layout(
+        font=CHART_FONT,
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=10, t=20, b=10),
+        hovermode="x unified",
+        hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
+        xaxis=dict(
+            title=dict(text="Datum", font=dict(color="#12323A", size=13)),
+            tickfont=dict(color="#234C56", size=12),
+            tickformat="%m.%Y",
+            hoverformat="%d.%m.%Y",
+            showgrid=False,
+            linecolor="#B3ECEE",
+        ),
+        yaxis=dict(
+            title=dict(text="Počet návštěvníků", font=dict(color="#12323A", size=13)),
+            tickfont=dict(color="#234C56", size=12),
+            gridcolor="#EFFCFC",
+            zeroline=False,
+        ),
+    )
+    return chart
+
+
+def build_occupancy_chart(df_wdays_data: pd.DataFrame):
+    chart = px.density_heatmap(
+        df_wdays_data,
+        x='hour',
+        y='den_v_tydnu',
+        z='visit_count',
+        histfunc='sum',
+        category_orders={'den_v_tydnu': DAYS_ORDER_TOP_DOWN},
+        color_continuous_scale=['#EFFCFC', '#B3ECEE', '#27A6B0', '#234C56', '#12323A'],
+        labels={'hour': 'Hodina', 'den_v_tydnu': 'Den v týdnu', 'visit_count': 'Počet návštěv'},
+        template="plotly_white",
+    )
+    chart.update_traces(
+        autobinx=False,
+        xbins=dict(size=3),
+        xgap=2,
+        ygap=2,
+        hovertemplate="<b>Den:</b> %{y}<br><b>Hodina:</b> %{x}:00<br><b>Návštěvy:</b> %{z:,}<extra></extra>",
+    )
+    chart.update_layout(
+        font=CHART_FONT,
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        margin=dict(l=10, r=10, t=20, b=10),
+        hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
+        xaxis=dict(
+            title=dict(text="Hodina", font=dict(color="#12323A", size=13)),
+            tickfont=dict(color="#234C56", size=12),
+            dtick=3,
+        ),
+        yaxis=dict(
+            title=dict(text="Den v týdnu", font=dict(color="#12323A", size=13)),
+            tickfont=dict(color="#234C56", size=12),
+            categoryorder="array",
+            categoryarray=list(reversed(DAYS_ORDER_TOP_DOWN)),
+        ),
+        coloraxis_colorbar=dict(
+            title=dict(text="Návštěvy", font=dict(color="#12323A", size=13)),
+            tickfont=dict(color="#234C56", size=12),
+        ),
+    )
+    return chart
+
+
+def build_share_donut_chart(
+    df_share: pd.DataFrame,
+    name_col: str,
+    value_col: str,
+    title: str,
+    hover_metric_label: str,
+    highlighted_value: str,
+):
+    df_sorted = df_share.sort_values(by=value_col, ascending=False).reset_index(drop=True)
+    categories = df_sorted[name_col].astype(str).tolist()
+    is_highlighted = highlighted_value != "Vše" and highlighted_value in categories
+
+    if is_highlighted:
+        color_map: dict[str, str] = {}
+        muted_idx = 0
+        for cat in categories:
+            if cat == highlighted_value:
+                color_map[cat] = "#27A6B0"
+            else:
+                color_map[cat] = MUTED_SLICE_PALETTE[muted_idx % len(MUTED_SLICE_PALETTE)]
+                muted_idx += 1
+
+        chart = px.pie(
+            df_sorted,
+            names=name_col,
+            values=value_col,
+            title=title,
+            hole=0.45,
+            color=name_col,
+            color_discrete_map=color_map,
+            template="plotly_white",
+        )
+        pulls = [0.10 if cat == highlighted_value else 0.0 for cat in categories]
+        text_colors = ["#FFFFFF" if cat == highlighted_value else "#12323A" for cat in categories]
+        chart.update_traces(
+            sort=False,
+            pull=pulls,
+            textinfo="percent",
+            textfont=dict(size=13, color=text_colors),
+            marker=dict(line=dict(color="#FFFFFF", width=2.5)),
+            hovertemplate=f"<b>%{{label}}</b><br>{hover_metric_label}: %{{value:,}} (%{{percent}})<extra></extra>",
+        )
+    else:
+        chart = px.pie(
+            df_sorted,
+            names=name_col,
+            values=value_col,
+            title=title,
+            hole=0.45,
+            color_discrete_sequence=DISTINCT_CHART_PALETTE,
+            template="plotly_white",
+        )
+        chart.update_traces(
+            sort=False,
+            textinfo="percent",
+            textfont=dict(size=13, color="#FFFFFF"),
+            marker=dict(line=dict(color="#FFFFFF", width=2.5)),
+            hovertemplate=f"<b>%{{label}}</b><br>{hover_metric_label}: %{{value:,}} (%{{percent}})<extra></extra>",
+        )
+
+    chart.update_layout(
+        font=CHART_FONT,
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        title=dict(text=title, font=dict(family="Oswald, sans-serif", size=18, color="#12323A")),
+        margin=dict(l=20, r=20, t=55, b=85),
+        hoverlabel=dict(bgcolor="#12323A", font_size=13, font_color="#FFFFFF"),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.08,
+            xanchor="center",
+            x=0.5,
+            font=dict(color="#12323A", size=13),
+            bgcolor="rgba(255, 255, 255, 0.95)",
+        ),
+    )
+    return chart
 
 # OFFICIAL FIELDGYM.CZ SVG LOGO
 FIELDGYM_LOGO_SVG = (
@@ -908,6 +1022,66 @@ st.markdown(
     .activity-card-footer b {
         color: #27A6B0;
     }
+
+    /* Filter Status Badges inside Visualizations */
+    .filter-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+        margin-bottom: 0.75rem;
+        padding: 0.5rem 0.75rem;
+        background-color: #F8FAFC;
+        border: 1px solid #E2E8F0;
+        border-radius: 8px;
+        font-size: 0.82rem;
+    }
+    .filter-bar-label {
+        font-weight: 700;
+        color: #12323A;
+        margin-right: 0.15rem;
+    }
+    .filter-pill {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.18rem 0.6rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        line-height: 1.35;
+    }
+    .filter-pill-default {
+        background-color: #FFFFFF;
+        color: #234C56;
+        border: 1px solid #CBD5E1;
+    }
+    .filter-pill-active {
+        background-color: #EFFCFC;
+        color: #12323A;
+        border: 1px solid #27A6B0;
+        font-weight: 600;
+    }
+    .filter-pill-highlight {
+        background-color: #12323A;
+        color: #B3ECEE;
+        border: 1px solid #27A6B0;
+        font-weight: 600;
+    }
+    .filter-pill-muted {
+        background-color: #F1F5F9;
+        color: #64748B;
+        border: 1px dashed #CBD5E1;
+    }
+    .share-highlight-callout {
+        margin-top: 0.45rem;
+        margin-bottom: 0.2rem;
+        padding: 0.5rem 0.8rem;
+        background-color: #EFFCFC;
+        border-left: 4px solid #27A6B0;
+        border-radius: 0 6px 6px 0;
+        font-size: 0.86rem;
+        color: #12323A;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -943,6 +1117,26 @@ with st.sidebar:
     )
     activity_type = st.selectbox("Aktivita", list_activities)
     tariff_type = st.selectbox("Tarif", list_tariffs)
+    st.caption("ℹ️ Rozsah filtrů je u každé sekce přehledně označen.")
+
+# LOAD FILTERED DATA BASED ON SIDEBAR SELECTIONS
+start_date, end_date = selected_dates
+date_is_filtered = (start_date != min_date) or (end_date != max_date)
+activity_is_filtered = activity_type != "Vše"
+tariff_is_filtered = tariff_type != "Vše"
+date_range_str = f"{start_date.strftime('%d.%m.%Y')} – {end_date.strftime('%d.%m.%Y')}"
+
+try:
+    df_trend, df_wdays, df_activities, df_tariffs = load_filtered_charts_data(
+        start_date,
+        end_date,
+        activity_type,
+        tariff_type,
+    )
+    df_activity_sparklines, df_activity_stats = load_activity_cards_data(tariff_type)
+except Exception as e:
+    st.error(f"❌ Chyba při načítání filtrovaných dat z databáze: {e}")
+    st.stop()
 
 # HEADER & OVERVIEW
 st.markdown('<div id="prehled-kpi"></div>', unsafe_allow_html=True)
@@ -961,6 +1155,13 @@ st.markdown(
 )
 st.markdown(
     '<p class="section-desc"><b>Přehled klíčových ukazatelů (KPI):</b> Karty níže shrnují aktuální kondici fitka – počet unikátních návštěvníků za posledních 30 dní v porovnání s předchozím třicetidenním obdobím, včerejší návštěvnost vůči dlouhodobému dennímu průměru a celkový počet aktivních členů oproti minulému měsíci.</p>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    build_filter_bar_html(
+        "Filtry:",
+        [("Žádné filtry se zde nepoužívají (celkový přehled fitka)", "muted")],
+    ),
     unsafe_allow_html=True,
 )
 
@@ -1000,8 +1201,20 @@ st.markdown(
     '<p class="section-desc"><b>Co graf ukazuje:</b> Spojnicový graf zobrazuje vývoj týdenního počtu unikátních návštěvníků v čase. Pomáhá odhalit sezónní výkyvy, dlouhodobý růst či pokles zájmu. Po najetí myší na křivku se zobrazí konkrétní číslo týdne, datum začátku týdne a přesný počet návštěvníků.</p>',
     unsafe_allow_html=True,
 )
+all_filters_bar = build_filter_bar_html(
+    "Aplikované filtry:",
+    [
+        (f"📅 Období: {date_range_str}", "active" if date_is_filtered else "default"),
+        (f"🏋️ Aktivita: {activity_type}", "active" if activity_is_filtered else "default"),
+        (f"💳 Tarif: {tariff_type}", "active" if tariff_is_filtered else "default"),
+    ],
+)
 with st.container(border=True):
-    st.plotly_chart(current_trend_chart, use_container_width=True, theme=None)
+    st.markdown(all_filters_bar, unsafe_allow_html=True)
+    if df_trend.empty:
+        st.info("Pro zvolenou kombinaci filtrů nejsou k dispozici žádná data.")
+    else:
+        st.plotly_chart(build_trend_chart(df_trend), use_container_width=True, theme=None)
 
 st.write("")
 
@@ -1013,7 +1226,11 @@ st.markdown(
     unsafe_allow_html=True,
 )
 with st.container(border=True):
-    st.plotly_chart(occupancy_chart, use_container_width=True, theme=None)
+    st.markdown(all_filters_bar, unsafe_allow_html=True)
+    if df_wdays.empty:
+        st.info("Pro zvolenou kombinaci filtrů nejsou k dispozici žádná data.")
+    else:
+        st.plotly_chart(build_occupancy_chart(df_wdays), use_container_width=True, theme=None)
 
 st.write("")
 
@@ -1021,20 +1238,98 @@ st.write("")
 st.markdown('<div id="podil-tarifu-a-aktivit"></div>', unsafe_allow_html=True)
 st.subheader('🎯 Podíl tarifů a aktivit', divider='gray')
 st.markdown(
-    '<p class="section-desc"><b>Co grafy ukazují:</b> Dvojice prstencových grafů porovnává strukturu návštěv podle typu tréninkové aktivity a rozložení členských tarifů. Po najetí kurzorem na libovolnou výseč se zobrazí přesný počet návštěv či členů i procentuální podíl.</p>',
+    '<p class="section-desc"><b>Co grafy ukazují:</b> Dvojice prstencových grafů porovnává strukturu návštěv podle typu tréninkové aktivity a rozložení členských tarifů. Při zvolení konkrétní aktivity či tarifu v postranním panelu se vybraná kategorie v příslušném grafu <b>zvýrazní vůči celku</b>, abyste viděli její skutečný procentuální podíl namísto 100 %.</p>',
     unsafe_allow_html=True,
 )
+
+activities_filter_pills = [
+    (f"📅 Období: {date_range_str}", "active" if date_is_filtered else "default"),
+    (f"💳 Tarif: {tariff_type}", "active" if tariff_is_filtered else "default"),
+    (
+        f"🎯 Zvýrazněná aktivita: {activity_type} (podíl na celku)"
+        if activity_is_filtered
+        else "🏋️ Aktivita: Vše",
+        "highlight" if activity_is_filtered else "default",
+    ),
+]
+tariffs_filter_pills = [
+    (f"📅 Období: {date_range_str}", "active" if date_is_filtered else "default"),
+    (f"🏋️ Aktivita: {activity_type}", "active" if activity_is_filtered else "default"),
+    (
+        f"🎯 Zvýrazněný tarif: {tariff_type} (podíl na celku)"
+        if tariff_is_filtered
+        else "💳 Tarif: Vše",
+        "highlight" if tariff_is_filtered else "default",
+    ),
+]
+
 col1, col2 = st.columns(2, gap="medium")
 with col1:
     with st.container(border=True):
-        st.plotly_chart(pie_chart_activities, use_container_width=True, theme=None)
+        st.markdown(build_filter_bar_html("Aplikované filtry:", activities_filter_pills), unsafe_allow_html=True)
+        if df_activities.empty:
+            st.info("Pro zvolenou kombinaci filtrů nejsou k dispozici žádná data.")
+        else:
+            st.plotly_chart(
+                build_share_donut_chart(
+                    df_activities,
+                    name_col="activity_type",
+                    value_col="total_visits",
+                    title="Podíl aktivit mezi členy",
+                    hover_metric_label="Počet návštěv",
+                    highlighted_value=activity_type,
+                ),
+                use_container_width=True,
+                theme=None,
+            )
+            if activity_is_filtered:
+                total_act_visits = int(df_activities["total_visits"].sum())
+                sel_row = df_activities[df_activities["activity_type"] == activity_type]
+                sel_visits = int(sel_row["total_visits"].iloc[0]) if not sel_row.empty else 0
+                sel_pct = (sel_visits / total_act_visits * 100.0) if total_act_visits else 0.0
+                sel_visits_str = f"{sel_visits:,}".replace(",", " ")
+                total_act_str = f"{total_act_visits:,}".replace(",", " ")
+                pct_str = f"{sel_pct:.1f} %".replace(".", ",")
+                st.markdown(
+                    f'<div class="share-highlight-callout">🎯 <b>Vybraná aktivita ({html.escape(activity_type)}):</b> '
+                    f'tvoří <b>{pct_str}</b> všech návštěv v daném výběru ({sel_visits_str} z {total_act_str}).</div>',
+                    unsafe_allow_html=True,
+                )
         st.markdown(
             '<div class="chart-caption">💡 <b>Podíl aktivit:</b> Zobrazuje, které tréninkové zóny a lekce generují největší podíl celkových návštěv ve fitku.</div>',
             unsafe_allow_html=True,
         )
 with col2:
     with st.container(border=True):
-        st.plotly_chart(pie_chart_tariffs, use_container_width=True, theme=None)
+        st.markdown(build_filter_bar_html("Aplikované filtry:", tariffs_filter_pills), unsafe_allow_html=True)
+        if df_tariffs.empty:
+            st.info("Pro zvolenou kombinaci filtrů nejsou k dispozici žádná data.")
+        else:
+            st.plotly_chart(
+                build_share_donut_chart(
+                    df_tariffs,
+                    name_col="tariff_type",
+                    value_col="count",
+                    title="Podíl tarifů mezi členy",
+                    hover_metric_label="Počet návštěv",
+                    highlighted_value=tariff_type,
+                ),
+                use_container_width=True,
+                theme=None,
+            )
+            if tariff_is_filtered:
+                total_tar_visits = int(df_tariffs["count"].sum())
+                sel_row = df_tariffs[df_tariffs["tariff_type"] == tariff_type]
+                sel_visits = int(sel_row["count"].iloc[0]) if not sel_row.empty else 0
+                sel_pct = (sel_visits / total_tar_visits * 100.0) if total_tar_visits else 0.0
+                sel_visits_str = f"{sel_visits:,}".replace(",", " ")
+                total_tar_str = f"{total_tar_visits:,}".replace(",", " ")
+                pct_str = f"{sel_pct:.1f} %".replace(".", ",")
+                st.markdown(
+                    f'<div class="share-highlight-callout">🎯 <b>Vybraný tarif ({html.escape(tariff_type)}):</b> '
+                    f'tvoří <b>{pct_str}</b> všech návštěv v daném výběru ({sel_visits_str} z {total_tar_str}).</div>',
+                    unsafe_allow_html=True,
+                )
         st.markdown(
             '<div class="chart-caption">💡 <b>Podíl tarifů:</b> Ukazuje zastoupení jednotlivých typů členství a permanentek mezi návštěvníky fitka.</div>',
             unsafe_allow_html=True,
@@ -1047,6 +1342,19 @@ st.markdown('<div id="vykonnost-aktivit"></div>', unsafe_allow_html=True)
 st.subheader('🏋️ Výkonnost aktivit (posledních 6 měsíců)', divider='gray')
 st.markdown(
     '<p class="section-desc"><b>Co karty ukazují:</b> Přehled každé z pěti hlavních aktivit fitka za posledních 6 měsíců. Vlevo vidíte týdenní trend popularity a procentuální růst či pokles (poslední 3 měsíce oproti předchozím 3 měsícům) ve srovnání s průměrem fitka, vpravo hlavní cílovou věkovou skupinu (jádro 50 % návštěvníků) a dole konkrétní marketingové doporučení.</p>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    build_filter_bar_html(
+        "Aplikované filtry:",
+        [
+            (
+                f"💳 Tarif: {tariff_type}" if tariff_is_filtered else "💳 Tarif: Vše (bez omezení)",
+                "active" if tariff_is_filtered else "default",
+            ),
+            ("ℹ️ Filtry Období (vždy posl. 6 měs.) a Aktivita se zde nepoužívají", "muted"),
+        ],
+    ),
     unsafe_allow_html=True,
 )
 
@@ -1197,10 +1505,13 @@ def build_activity_cards_html(df_stats: pd.DataFrame, df_sparklines: pd.DataFram
     return f'<div class="activity-cards-grid">{"".join(cards_html)}</div>'
 
 
-st.markdown(
-    build_activity_cards_html(df_activity_stats, df_activity_sparklines),
-    unsafe_allow_html=True,
-)
+if df_activity_stats.empty:
+    st.info("Pro zvolený tarif nejsou za posledních 6 měsíců k dispozici žádná data.")
+else:
+    st.markdown(
+        build_activity_cards_html(df_activity_stats, df_activity_sparklines),
+        unsafe_allow_html=True,
+    )
 
 st.write("")
 
@@ -1209,6 +1520,13 @@ st.markdown('<div id="tabulka-churnu"></div>', unsafe_allow_html=True)
 st.subheader('⚠️ Tabulka churnu (riziko odchodu)', divider='gray')
 st.markdown(
     '<p class="section-desc"><b>Co tabulka ukazuje:</b> Přehled členů s rizikem odchodu (tzv. <i>churn</i>), kteří fitko delší dobu nenavštívili. Pro každého člena uvádí celkový počet historických návštěv, datum první a poslední návštěvy a počet dní od posledního vstupu – slouží jako podklad pro retenční oslovení.</p>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    build_filter_bar_html(
+        "Filtry:",
+        [("Žádné filtry se zde nepoužívají (celková databáze členů)", "muted")],
+    ),
     unsafe_allow_html=True,
 )
 
